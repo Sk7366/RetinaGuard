@@ -2,8 +2,10 @@
  * Authentication Service (FastAPI / Supabase Auth ready)
  */
 
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { User, UserRole, HelperRoleTitle, VerificationStatus } from '../types';
 import { ROLE_PERMISSIONS } from './permissions';
+import { supabase } from '../services/supabaseClient';
 
 const STORAGE_KEY = 'retinaguard_auth_user';
 
@@ -26,16 +28,22 @@ export const authService = {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed: User = JSON.parse(saved);
-        // Only return authenticated user if they explicitly completed sign in with active token
+        // Only return demo authenticated user if they explicitly completed sign in with active demo token.
+        // Never treat cached Supabase profile metadata in localStorage as proof of a valid session.
         if (
           parsed &&
           parsed.isLoggedIn === true &&
+          parsed.authProvider !== 'supabase' &&
           parsed.role !== 'public' &&
           parsed.id !== 'guest-patient' &&
           Boolean(parsed.token) &&
           Boolean(parsed.email)
         ) {
-          return parsed;
+          return {
+            ...parsed,
+            authProvider: 'demo',
+            isDemoVerification: parsed.isDemoVerification ?? true,
+          };
         }
       }
     } catch {
@@ -58,7 +66,122 @@ export const authService = {
   },
 
   /**
-   * Check if the current session is an authenticated user (not guest)
+   * Map a verified Supabase Auth user into an in-memory RetinaGuard User object.
+   * Deliberately omits access/refresh tokens so Supabase remains the sole session store.
+   */
+  mapSupabaseUser(supaUser: SupabaseUser): User {
+    const email = supaUser.email || '';
+    const isConfirmed = Boolean(supaUser.email_confirmed_at);
+    const metadataName =
+      typeof supaUser.user_metadata?.full_name === 'string'
+        ? supaUser.user_metadata.full_name
+        : typeof supaUser.user_metadata?.name === 'string'
+        ? supaUser.user_metadata.name
+        : '';
+
+    return {
+      id: supaUser.id,
+      email,
+      name: metadataName || (email ? email.split('@')[0] : 'Supabase User'),
+      role: 'patient',
+      experience: 'patient',
+      emailVerified: isConfirmed,
+      phoneVerified: Boolean(supaUser.phone_confirmed_at),
+      verificationStatus: isConfirmed ? 'verified' : 'unverified',
+      isDemoVerification: false,
+      authProvider: 'supabase',
+      permissions: ROLE_PERMISSIONS.patient,
+      authorizedRoles: ['patient'],
+      voiceGuidanceEnabled: true,
+      isLoggedIn: true,
+    };
+  },
+
+  /**
+   * Request a numeric email OTP from Supabase for an existing user.
+   * Uses shouldCreateUser: false to avoid unrestricted public registration,
+   * and omits emailRedirectTo so hash-based routing is unaffected.
+   */
+  async requestSupabaseEmailOtp(email: string): Promise<void> {
+    if (!supabase) {
+      throw new Error('Supabase is not configured in this environment.');
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      throw new Error('Please enter a valid email address.');
+    }
+
+    const { error } = await supabase.auth.signInWithOtp({
+      email: normalizedEmail,
+      options: {
+        shouldCreateUser: false,
+      },
+    });
+
+    if (error) {
+      throw new Error(error.message || 'Unable to send verification code.');
+    }
+  },
+
+  /**
+   * Verify a numeric email OTP with Supabase and establish a genuine session.
+   * Clears any stale demo localStorage profile and never stores Supabase tokens there.
+   */
+  async verifySupabaseEmailOtp(email: string, code: string): Promise<User> {
+    if (!supabase) {
+      throw new Error('Supabase is not configured in this environment.');
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const cleanedCode = code.replace(/\D/g, '');
+
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      throw new Error('Please enter a valid email address.');
+    }
+
+    if (cleanedCode.length < 6 || cleanedCode.length > 8) {
+      throw new Error('Please enter the numeric verification code from your email.');
+    }
+
+    const { data, error } = await supabase.auth.verifyOtp({
+      email: normalizedEmail,
+      token: cleanedCode,
+      type: 'email',
+    });
+
+    if (error || !data.session || !data.user) {
+      throw new Error(
+        error?.message || 'Invalid or expired verification code. Please try again.'
+      );
+    }
+
+    // Remove any demo profile so local mock auth cannot be confused with a real session.
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+
+    return this.mapSupabaseUser(data.user);
+  },
+
+  /**
+   * Sign out of both genuine Supabase Auth and local demo authentication state.
+   */
+  async signOutSupabase(): Promise<User> {
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch (err) {
+        console.warn('Supabase sign-out failed:', err);
+      }
+    }
+    return this.logout();
+  },
+
+  /**
+   * Check if the current session is an authenticated demo user (not guest)
    */
   isAuthenticated(): boolean {
     const user = this.getCurrentUser();

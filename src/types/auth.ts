@@ -69,6 +69,7 @@ export interface User {
   registeredAt?: string;
   verificationStatus?: VerificationStatus;
   isDemoVerification?: boolean;
+  authProvider?: 'demo' | 'supabase';
   permissions: Permission[];
   clinicId?: string;
   clinicName?: string;

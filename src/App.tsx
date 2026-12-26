@@ -46,6 +46,7 @@ import { ScreeningHelperVerificationGate } from './components/ScreeningHelperVer
 import { ResearcherVerificationGate } from './components/ResearcherVerificationGate';
 import { accessibilityService } from './services/accessibilityService';
 import { authService } from './auth/authService';
+import { supabase } from './services/supabaseClient';
 import {
   AccessibilitySettings,
   AppExperience,
@@ -125,6 +126,40 @@ function AppContent() {
 
   // Voice Guidance state (narrates screening step-by-step for helpers)
   const [voiceGuidanceEnabled, setVoiceGuidanceEnabled] = useState<boolean>(true);
+
+  // Sync genuine Supabase session into app state without storing tokens in mock localStorage
+  useEffect(() => {
+    if (!supabase) return;
+    let isMounted = true;
+
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!isMounted) return;
+        if (data.session?.user) {
+          setCurrentUser(authService.mapSupabaseUser(data.session.user));
+        }
+      })
+      .catch(() => {
+        // leave current demo/guest state untouched on read failure
+      });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(
+      (event, session) => {
+        if (!isMounted) return;
+        if (session?.user) {
+          setCurrentUser(authService.mapSupabaseUser(session.user));
+        } else if (event === 'SIGNED_OUT') {
+          setCurrentUser(authService.getCurrentUser());
+        }
+      }
+    );
+
+    return () => {
+      isMounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
 
   // Accessibility & Localization state from I18nContext
   const { language: currentLanguage, setLanguage: setCurrentLanguage, t } = useTranslation();
@@ -443,9 +478,9 @@ function AppContent() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Logout handler
-  const handleLogout = () => {
-    const guest = authService.logout();
+  // Logout handler — clears both genuine Supabase session and demo localStorage state
+  const handleLogout = async () => {
+    const guest = await authService.signOutSupabase();
     setCurrentUser(guest);
     setExperience('patient');
     setIsProviderMode(false);
@@ -680,8 +715,11 @@ function AppContent() {
             {publicRoute === 'my-reports' && (
               <PatientReportsView
                 currentUser={currentUser}
-                onOpenScreeningJourney={() => navigatePublic('my-screening')}
-                onFindScreening={() => navigatePublic('find-screening')}
+                onNavigateToScreening={() => navigatePublic('find-screening')}
+                onOpenAuth={() => {
+                  setPatientAuthInitialTab('login');
+                  setIsPatientAuthModalOpen(true);
+                }}
               />
             )}
 
@@ -1061,12 +1099,18 @@ function AppContent() {
         }}
       />
 
-      {/* Patient Registration & OTP Verification Modal */}
+      {/* Patient Auth Modal (Genuine Supabase Email OTP + Separate Demo Registration) */}
       <PatientAuthModal
         isOpen={isPatientAuthModalOpen}
         onClose={() => setIsPatientAuthModalOpen(false)}
         onSuccess={(user) => {
-          handleSuccessLogin(user);
+          if (publicRoute === 'my-reports' && user.role === 'patient') {
+            setCurrentUser(user);
+            setExperience('patient');
+            setIsProviderMode(false);
+          } else {
+            handleSuccessLogin(user);
+          }
           setIsPatientAuthModalOpen(false);
         }}
         onSwitchToStaffLogin={() => {
