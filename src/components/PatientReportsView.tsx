@@ -1,4 +1,6 @@
-import React, { useState } from 'react';
+import { supabase } from '../services/supabaseClient';
+import React, { useEffect, useRef, useState } from 'react';
+import { jsPDF } from 'jspdf';
 import {
   FileText,
   Mail,
@@ -16,6 +18,8 @@ import {
   Building,
   User,
   ExternalLink,
+  Loader2,
+  X,
 } from 'lucide-react';
 import { useTranslation } from '../i18n/I18nContext';
 import { User as UserType } from '../types';
@@ -23,7 +27,7 @@ import { User as UserType } from '../types';
 interface PatientReportsViewProps {
   currentUser: UserType;
   onNavigateToScreening: () => void;
-  onOpenAuth: () => void;
+  onOpenAuth?: () => void;
 }
 
 interface MockReport {
@@ -53,15 +57,115 @@ export const PatientReportsView: React.FC<PatientReportsViewProps> = ({
   const { t } = useTranslation();
   const [selectedReport, setSelectedReport] = useState<MockReport | null>(null);
   const [emailSentId, setEmailSentId] = useState<string | null>(null);
+  const [emailSendingId, setEmailSendingId] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [expandedTechId, setExpandedTechId] = useState<string | null>(null);
+  const [supabaseSession, setSupabaseSession] = useState<{
+    email: string;
+    emailConfirmed: boolean;
+  } | null>(null);
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(Boolean(supabase));
+  const emailSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (emailSuccessTimerRef.current) {
+        clearTimeout(emailSuccessTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setSupabaseSession(null);
+      setIsCheckingSession(false);
+      return;
+    }
+
+    let isMounted = true;
+
+    const applySession = (
+      session: { user?: { email?: string | null; email_confirmed_at?: string | null } } | null
+    ) => {
+      if (!isMounted) return;
+      if (session?.user?.email) {
+        setSupabaseSession({
+          email: session.user.email,
+          emailConfirmed: Boolean(session.user.email_confirmed_at),
+        });
+      } else {
+        setSupabaseSession(null);
+      }
+      setIsCheckingSession(false);
+    };
+
+    supabase.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (error) {
+          applySession(null);
+          return;
+        }
+        applySession(data.session);
+      })
+      .catch(() => applySession(null));
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        applySession(session);
+      }
+    );
+
+    return () => {
+      isMounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
 
   const handleDownloadPdf = (reportId: string) => {
-    setDownloadingId(reportId);
-    setTimeout(() => {
-      setDownloadingId(null);
-    }, 3000);
-  };
+  const report = mockReports.find((item) => item.id === reportId);
+
+  if (!report) return;
+
+  setDownloadingId(reportId);
+
+  try {
+    const pdf = new jsPDF();
+
+    pdf.setFontSize(20);
+    pdf.text('RetinaGuard - DEMO REPORT', 20, 25);
+
+    pdf.setFontSize(12);
+    pdf.text(`Report ID: ${report.id}`, 20, 45);
+    pdf.text(`Date: ${report.date}`, 20, 55);
+
+    pdf.text('Screening Center:', 20, 70);
+    pdf.text(pdf.splitTextToSize(report.centerName, 170), 20, 80);
+
+    pdf.text('Screening Result:', 20, 105);
+    pdf.text(pdf.splitTextToSize(report.gradeName, 170), 20, 115);
+
+    pdf.text('Summary:', 20, 135);
+    pdf.text(pdf.splitTextToSize(report.plainSummary, 170), 20, 145);
+
+    pdf.text('Recommended Action:', 20, 180);
+    pdf.text(pdf.splitTextToSize(report.recommendedAction, 170), 20, 190);
+
+    pdf.text(
+      'DEMO DATA ONLY. Consult a qualified eye-care professional.',
+      20,
+      250
+    );
+
+    pdf.save(`${report.id}.pdf`);
+  } catch (error) {
+    console.error('PDF generation failed:', error);
+    alert('Unable to download the PDF report.');
+  } finally {
+    setDownloadingId(null);
+  }
+};
 
   const mockReports: MockReport[] = [
     {
@@ -106,15 +210,84 @@ export const PatientReportsView: React.FC<PatientReportsViewProps> = ({
     },
   ];
 
-  const handleSendEmail = (report: MockReport) => {
-    if (!currentUser.emailVerified) {
-      onOpenAuth();
+  const handleSendEmail = async (report: MockReport) => {
+    if (!supabase) {
+      setEmailSentId(null);
+      setEmailError("Supabase is not configured.");
       return;
     }
-    setEmailSentId(report.id);
-    setTimeout(() => {
-      setEmailSentId(null);
-    }, 4000);
+
+    if (emailSendingId) return;
+
+    if (emailSuccessTimerRef.current) {
+      clearTimeout(emailSuccessTimerRef.current);
+      emailSuccessTimerRef.current = null;
+    }
+
+    setEmailSendingId(report.id);
+    setEmailSentId(null);
+    setEmailError(null);
+
+    try {
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession();
+
+      if (sessionError || !sessionData.session) {
+        onOpenAuth?.();
+        throw new Error("Please sign in with your verified Supabase account.");
+      }
+
+      const { data, error } = await supabase.functions.invoke<{
+        success?: boolean;
+      }>("send-demo-report", { body: {} });
+
+      if (error) {
+        const status =
+          typeof error === "object" &&
+          error !== null &&
+          "context" in error &&
+          error.context instanceof Response
+            ? error.context.status
+            : undefined;
+
+        if (status === 401) {
+          onOpenAuth?.();
+          throw new Error("Please sign in with your verified Supabase account.");
+        }
+        if (status === 403) {
+          throw new Error(
+            "Your signed-in account is not authorized to receive demo reports."
+          );
+        }
+        if (status === 500 || status === 502) {
+          throw new Error(
+            "Email delivery failed on the server. Please try again later."
+          );
+        }
+
+        throw new Error(
+          "Email could not be sent. Please check your account and try again."
+        );
+      }
+
+      if (!data?.success) {
+        throw new Error(
+          "Email could not be sent. Please check your account and try again."
+        );
+      }
+
+      setEmailSentId(report.id);
+      emailSuccessTimerRef.current = setTimeout(() => {
+        setEmailSentId(null);
+        emailSuccessTimerRef.current = null;
+      }, 4000);
+    } catch (error) {
+      setEmailError(
+        error instanceof Error ? error.message : "Unable to send email."
+      );
+    } finally {
+      setEmailSendingId(null);
+    }
   };
 
   return (
@@ -157,38 +330,87 @@ export const PatientReportsView: React.FC<PatientReportsViewProps> = ({
         </div>
       </div>
 
-      {/* VERIFIED EMAIL BADGE */}
+      {/* VERIFIED EMAIL BADGE (GENUINE SUPABASE SESSION STATUS) */}
       <div className="p-3.5 rounded-2xl bg-[#FFFDF9] border border-[#EFE4DC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2.5">
-          <Mail className="w-4 h-4 text-[#F05A28]" />
-          <div>
-            <span className="font-semibold text-[#2B2024]">{t("deliveryEmailLabel", "Delivery Email:")} </span>
-            <span className="text-[#6F6267] font-mono">{currentUser.email}</span>
-            {currentUser.emailVerified ? (
-              <span className="ml-2 inline-flex items-center text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                {t("verifiedBadge", "Verified ✓")}
-              </span>
+        <div className="flex items-start sm:items-center gap-2.5">
+          <Mail className="w-4 h-4 text-[#F05A28] shrink-0 mt-0.5 sm:mt-0" />
+          <div className="space-y-0.5">
+            {isCheckingSession ? (
+              <span className="text-[#6F6267]">Checking Supabase session...</span>
+            ) : supabaseSession ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#2B2024]">
+                  Supabase Email:
+                </span>
+                <span className="text-[#6F6267] font-mono">
+                  {supabaseSession.email}
+                </span>
+                {supabaseSession.emailConfirmed ? (
+                  <span className="inline-flex items-center text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                    Verified Supabase Session ✓
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                    Supabase Email Unconfirmed
+                  </span>
+                )}
+              </div>
             ) : (
-              <span className="ml-2 inline-flex items-center text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                {t("unverifiedBadge", "Unverified (Verify to send)")}
-              </span>
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#2B2024]">
+                    {t("deliveryEmailLabel", "Delivery Email:")}
+                  </span>
+                  <span className="text-[#6F6267]">Not signed in with Supabase</span>
+                  <span className="inline-flex items-center text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                    Sign in required to send
+                  </span>
+                </div>
+                {currentUser.isLoggedIn &&
+                  currentUser.authProvider !== 'supabase' &&
+                  currentUser.email && (
+                    <p className="text-[11px] text-[#9E8D91]">
+                      Active demo profile ({currentUser.email}) is local-only and cannot send real report emails.
+                    </p>
+                  )}
+              </>
             )}
           </div>
         </div>
 
-        {!currentUser.emailVerified && (
+        {!isCheckingSession && !supabaseSession && onOpenAuth && (
           <button
             type="button"
             onClick={onOpenAuth}
-            className="text-xs font-semibold text-[#F05A28] hover:underline shrink-0"
+            className="text-xs font-semibold text-[#F05A28] hover:underline shrink-0 cursor-pointer self-start sm:self-auto"
           >
-            {t("verifyEmailNowLink", "Verify Email Now →")}
+            Sign in with Email OTP →
           </button>
         )}
       </div>
 
       {/* REPORT LIST */}
       <div className="space-y-4">
+        {emailError && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-start justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertOctagon className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <span>{emailError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEmailError(null)}
+              aria-label="Dismiss email error"
+              className="text-red-500 hover:text-red-800 shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {mockReports.map((report) => {
           const isNormal = report.status === 'normal';
           const isReview = report.status === 'review_recommended';
@@ -258,12 +480,19 @@ export const PatientReportsView: React.FC<PatientReportsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handleSendEmail(report)}
-                    disabled={emailSentId === report.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#EFE4DC] bg-white hover:bg-[#FFFDF9] text-xs font-semibold text-[#2B2024] transition-colors"
+                    disabled={Boolean(emailSendingId) || emailSentId === report.id}
+                    aria-busy={emailSendingId === report.id}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#EFE4DC] bg-white hover:bg-[#FFFDF9] text-xs font-semibold text-[#2B2024] transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                   >
-                    <Send className="w-3.5 h-3.5 text-[#F05A28]" />
+                    {emailSendingId === report.id ? (
+                      <Loader2 className="w-3.5 h-3.5 text-[#F05A28] animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5 text-[#F05A28]" />
+                    )}
                     <span>
-                      {emailSentId === report.id
+                      {emailSendingId === report.id
+                        ? "Sending..."
+                        : emailSentId === report.id
                         ? t("sentToEmailSuccess", "Sent to Email ✓")
                         : t("sendReportToEmailBtn", "Send Report to Verified Email")}
                     </span>

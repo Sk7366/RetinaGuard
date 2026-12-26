@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from '../i18n/I18nContext';
 import { User } from '../types';
+import { authService } from '../auth/authService';
 import { SUPPORTED_LANGUAGES } from '../i18n/translations';
 import {
   accessibilityService,
@@ -227,11 +228,27 @@ export const PatientProfileView: React.FC<PatientProfileViewProps> = ({
   };
 
   const handleSavePersonalInfo = (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsEditingAccount(false);
-    setShowSaveToast(true);
-    setTimeout(() => setShowSaveToast(false), 3000);
-  };
+  e.preventDefault();
+
+  const updatedUser = authService.updateCurrentUser({
+    name,
+    email,
+    phone,
+    dateOfBirth: dob,
+  });
+
+  if (!updatedUser) {
+    alert("Unable to save profile changes.");
+    return;
+  }
+
+  setIsEditingAccount(false);
+  setShowSaveToast(true);
+
+  setTimeout(() => {
+    setShowSaveToast(false);
+  }, 3000);
+};
 
   const handleVerifyEmail = () => {
     setEmailVerified(true);
